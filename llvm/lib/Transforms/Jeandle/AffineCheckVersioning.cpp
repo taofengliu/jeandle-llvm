@@ -10,16 +10,17 @@
 
 #include "llvm/Transforms/Jeandle/AffineCheckVersioning.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
-#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/InstructionSimplify.h"
-#include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/ConstantRange.h"
@@ -36,6 +37,7 @@
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LoopConstrainer.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 
@@ -786,6 +788,119 @@ void removeProvedConditions(const VersionPlan &Plan) {
   }
 }
 
+bool constrainSafePrefix(const VersionPlan &Plan,
+                         ArrayRef<ExpandedRange> Ranges, ScalarEvolution &SE,
+                         LoopInfo &LI, DominatorTree &DT,
+                         OptimizationRemarkEmitter &ORE) {
+  Loop *L = Plan.L;
+  if (!Plan.Step.isOne() || !match(Plan.Init, m_ZeroInt()) ||
+      !Plan.Init->getType()->isIntegerTy(32) ||
+      (Plan.Predicate != ICmpInst::ICMP_NE &&
+       Plan.Predicate != ICmpInst::ICMP_SLT &&
+       Plan.Predicate != ICmpInst::ICMP_ULT) ||
+      !SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_SLT, SE.getSCEV(Plan.Init),
+                                   SE.getSCEV(Plan.Limit)))
+    return false;
+
+  // Whole-range versioning keeps its inexpensive endpoint comparison for
+  // deopt-only checks. An ordinary failure path can repeatedly execute a
+  // substantial checked prefix before reaching the same handler.
+  if (none_of(Plan.Conditions, [&](const CheckCondition &C) {
+        BranchInst *Br = C.Branch;
+        unsigned FailIndex = L->contains(Br->getSuccessor(0)) ? 1 : 0;
+        BasicBlock *Fail = Br->getSuccessor(FailIndex);
+        return !Fail->getPostdominatingDeoptimizeCall();
+      }))
+    return false;
+
+  Value *Length = Ranges.front().Check->Length;
+  Value *Step = Ranges.front().Step;
+  if (!Length->getType()->isIntegerTy(32) || !Step->getType()->isIntegerTy(32))
+    return false;
+  int64_t MinOffset = INT32_MAX, MaxOffset = 0;
+  for (const ExpandedRange &R : Ranges) {
+    auto *Offset = dyn_cast<ConstantInt>(R.First);
+    if (R.Check->Length != Length || R.Step != Step || !Offset ||
+        !R.First->getType()->isIntegerTy(32) || Offset->isNegative())
+      return false;
+    MinOffset = std::min(MinOffset, Offset->getSExtValue());
+    MaxOffset = std::max(MaxOffset, Offset->getSExtValue());
+  }
+  if (MaxOffset == INT32_MAX)
+    return false;
+  if (auto *C = dyn_cast<ConstantInt>(Step)) {
+    if (!C->getValue().isStrictlyPositive())
+      return false;
+  } else if (MinOffset != 0) {
+    // A negative step with a nonzero starting index can have a long valid
+    // traversal. Leave such loops to the sign-independent endpoint guard.
+    return false;
+  }
+  const char *Failure = nullptr;
+  auto Structure = LoopStructure::parseLoopStructure(SE, *L, true, Failure);
+  if (!Structure || Structure->LoopExitAt != Plan.Limit)
+    return false;
+
+  BasicBlock *Entry = L->getLoopPreheader();
+  Instruction *At = Entry->getTerminator();
+  IRBuilder<> B(At);
+  unsigned MinTrips = std::max(1u, MinVersionedTripCount.getValue());
+  // Reject a short or immediately failing traversal before computing the
+  // quotient. For a nonnegative step the first MinTrips accesses are safe
+  // exactly when the largest offset's last access is below the length.
+  Value *LastIndex = B.CreateAdd(B.getInt64(MaxOffset),
+                                 B.CreateMul(B.CreateSExt(Step, B.getInt64Ty()),
+                                             B.getInt64(MinTrips - 1)));
+  Value *EnoughIterations = B.CreateICmpUGE(Plan.Limit, B.getInt32(MinTrips));
+  Value *EnoughElements =
+      B.CreateICmpULT(LastIndex, B.CreateZExt(Length, B.getInt64Ty()));
+  Value *UsePrefix = B.CreateAnd(B.CreateICmpSGE(Step, B.getInt32(0)),
+                                 B.CreateAnd(EnoughIterations, EnoughElements));
+  DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Eager);
+  Instruction *Compute =
+      SplitBlockAndInsertIfThen(UsePrefix, At, false, nullptr, &DTU, &LI);
+  Compute->getParent()->setName("affine.prefix.limit");
+  SE.forgetLoop(L);
+  B.SetInsertPoint(Compute);
+  Value *Available = B.CreateSub(Length, B.getInt32(MaxOffset + 1));
+  Value *Divisor =
+      B.CreateBinaryIntrinsic(Intrinsic::umax, Step, B.getInt32(1));
+  // For positive stride the last starting offset reaches the bound first.
+  // The quotient counts complete safe advances from that offset. For a zero
+  // stride the indices remain in range for the entire original loop.
+  Value *Count = B.CreateAdd(B.CreateUDiv(Available, Divisor), B.getInt32(1),
+                             "affine.prefix.count");
+  Count =
+      B.CreateSelect(B.CreateICmpEQ(Step, B.getInt32(0)), Plan.Limit, Count);
+  Count = B.CreateBinaryIntrinsic(Intrinsic::umin, Count, Plan.Limit);
+  // A short execution enters the original checked loop with its original
+  // state. Larger executions continue there only after the checked range
+  // is exhausted, with exactly the phis produced by the prefix.
+  B.SetInsertPoint(At);
+  PHINode *End = B.CreatePHI(B.getInt32Ty(), 2, "affine.prefix.end");
+  End->addIncoming(B.getInt32(0), Entry);
+  End->addIncoming(Count, Compute->getParent());
+  LoopConstrainer::SubRanges Bounds;
+  Bounds.HighLimit = SE.getUnknown(End);
+  auto RecordLoop = [](Loop *, bool) {};
+  LoopConstrainer Constrainer(*L, LI, RecordLoop, *Structure, SE, DT,
+                              Plan.Init->getType(), Bounds);
+  bool Constrained = Constrainer.run();
+  assert(Constrained && "the bounds phi is available in the loop preheader");
+  if (!Constrained)
+    return true;
+  if (WidenCheckedIndices)
+    widenCheckedIndexUses(Plan, Ranges, SE);
+  removeProvedConditions(Plan);
+  addStringMetadataToLoop(L, VersionedMD, 1);
+  ORE.emit([&] {
+    return OptimizationRemark("jeandle-affine-check-versioning", "SafePrefix",
+                              L->getHeader()->getTerminator())
+           << "constrained an affine prefix with checked recovery";
+  });
+  return true;
+}
+
 bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
                   LoopInfo &LI, AssumptionCache &AC, TargetTransformInfo &TTI,
                   OptimizationRemarkEmitter &ORE) {
@@ -810,6 +925,10 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   // queries so a successful loop check cannot prove its own entry predicate.
   for (Instruction *I : Expander.getAllInsertedInstructions())
     I->dropPoisonGeneratingFlags();
+  if (constrainSafePrefix(Plan, Ranges, SE, LI, DT, ORE)) {
+    Cleaner.markResultUsed();
+    return true;
+  }
   SimplifyQuery Q(At->getModule()->getDataLayout(), &DT, &AC, At);
   bool CheckMin, CheckMax;
   unsigned Bits = getGuardWidth(Plan, Ranges, Q, CheckMin, CheckMax);

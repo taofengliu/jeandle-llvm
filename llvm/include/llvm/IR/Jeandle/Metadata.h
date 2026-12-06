@@ -32,6 +32,8 @@ public:
 
   static constexpr const char *JavaKlassExact = "java-klass-exact";
 
+  static constexpr const char *JavaFieldAccess = "jeandle.java.field";
+
   static constexpr const char *InlineScopeID = "inline-scope-id";
 
   // Positive permission for a cold null failure with recompilation feedback.

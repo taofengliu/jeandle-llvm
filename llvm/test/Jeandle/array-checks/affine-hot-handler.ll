@@ -137,5 +137,87 @@ second.fail:
 second.exit:
   ret i32 42
 }
+; A failed long-range guard should still run the legal prefix without checks.
+; The recovery loop resumes the current sum and executes the original checks.
+define i32 @grouped_prefix(i32 noundef %end, i32 noundef %scale,
+                           i32 noundef range(i32 0, -2147483648) %length) {
+; CHECK-LABEL: define i32 @grouped_prefix(
+; CHECK: br i1 {{.*}}, label %affine.prefix.limit, label %[[JOIN:[^ ]+]]
+; CHECK: affine.prefix.limit:
+; CHECK: udiv i32
+; CHECK: %affine.prefix.count = add i32
+; CHECK: br label %[[JOIN]]
+; CHECK: [[JOIN]]:
+; CHECK: %exit.mainloop.at = phi i32 [ 0, %preheader ], [ {{.*}}, %affine.prefix.limit ]
+; CHECK: loop:
+; CHECK: br i1 true, label %second, label
+; CHECK: second:
+; CHECK: br i1 true, label %body, label
+; CHECK: fail:
+; CHECK: call i32 @handler
+; CHECK: loop.postloop:
+; CHECK: %x.ok.postloop = icmp ult
+; CHECK: %y.ok.postloop = icmp ult
+entry:
+  %enter = icmp sgt i32 %end, 0
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %preheader ], [ %next, %body ]
+  %sum = phi i32 [ 0, %preheader ], [ %sum.y, %body ]
+  %x = mul i32 %i, %scale
+  %x.ok = icmp ult i32 %x, %length
+  br i1 %x.ok, label %second, label %fail
+second:
+  %sum.x = add i32 %sum, %x
+  call void @effect(i32 %sum.x)
+  %y = add i32 %x, 2
+  %y.ok = icmp ult i32 %y, %length
+  br i1 %y.ok, label %body, label %fail
+body:
+  %sum.y = add i32 %sum.x, %y
+  %next = add nsw i32 %i, 1
+  %again = icmp slt i32 %next, %end
+  br i1 %again, label %loop, label %exit
+fail:
+  %partial = phi i32 [ %sum, %loop ], [ %sum.x, %second ]
+  %handled = call i32 @handler(i32 %partial)
+  ret i32 %handled
+exit:
+  %result = phi i32 [ 0, %entry ], [ %sum.y, %body ]
+  ret i32 %result
+}
+
+; LoopSimplify creates a forwarding exit when the deopt target is shared.
+; A deopt-only check still benefits from the cheaper whole-range guard.
+define i32 @shared_deopt(i32 noundef %end, i32 noundef %scale,
+                         i32 noundef range(i32 0, -2147483648) %length) {
+; CHECK-LABEL: define i32 @shared_deopt(
+; CHECK-NOT: udiv
+; CHECK: affine.fast:
+; CHECK: loop:
+; CHECK: br i1 true
+entry:
+  %enter = icmp sgt i32 %end, 0
+  br i1 %enter, label %loop, label %fail
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %index = mul i32 %i, %scale
+  %ok = icmp ult i32 %index, %length
+  br i1 %ok, label %body, label %fail
+body:
+  call void @effect(i32 %index)
+  %next = add nsw i32 %i, 1
+  %again = icmp slt i32 %next, %end
+  br i1 %again, label %loop, label %exit
+fail:
+  %state = phi i32 [ 0, %entry ], [ %i, %loop ]
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 %state) ]
+  ret i32 %r
+exit:
+  ret i32 0
+}
+
 !0 = !{!"branch_weights", i32 1048575, i32 1}
 !java-method-compilation = !{}

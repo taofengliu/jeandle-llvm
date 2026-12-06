@@ -148,6 +148,26 @@ struct StripMineShape {
   ICmpInst::Predicate ContinuePredicate;
 };
 
+static bool isUnsignedEntryOrdered(Loop *L, ICmpInst::Predicate Pred,
+                                   const SCEV *Start, const SCEV *Limit,
+                                   ScalarEvolution &SE, unsigned &Budget) {
+  if (Budget == 0)
+    return false;
+  --Budget;
+  if (SE.isLoopEntryGuardedByCond(L, Pred, Start, Limit))
+    return true;
+  // Range constraining can combine separately guarded limits into a min or
+  // max. Prove the order against every input when the combined limit does
+  // not have a dominating comparison of its own.
+  const auto *Extremum = dyn_cast<SCEVMinMaxExpr>(Limit);
+  if (!Extremum || (Pred == ICmpInst::ICMP_ULT ? !isa<SCEVUMinExpr>(Limit)
+                                               : !isa<SCEVUMaxExpr>(Limit)))
+    return false;
+  return llvm::all_of(Extremum->operands(), [&](const SCEV *Bound) {
+    return isUnsignedEntryOrdered(L, Pred, Start, Bound, SE, Budget);
+  });
+}
+
 // Narrow preconditions kept simple so the CFG surgery is auditable:
 // LoopSimplify form, a single primary counted exit whose conditional branch is
 // ExitCmp (ordinary side exits are permitted alongside it), a relational
@@ -290,6 +310,18 @@ std::optional<StripMineShape> checkStripMineShape(Loop *L, const IVInfo &IV,
   const SCEV *Limit = SE.getSCEV(ExitCmp->getOperand(LimitIdx));
   bool FirstIterationGuaranteed =
       SE.isLoopEntryGuardedByCond(L, ContinuePred, Start, Limit);
+  if (CanonicalizedNE && !FirstIterationGuaranteed &&
+      isGuaranteedNotToBeUndefOrPoison(ExitCmp->getOperand(LimitIdx)) &&
+      isGuaranteedNotToBeUndefOrPoison(
+          IV.Phi->getIncomingValueForBlock(Preheader))) {
+    ICmpInst::Predicate UnsignedPred =
+        Increasing ? ICmpInst::ICMP_ULT : ICmpInst::ICMP_UGT;
+    unsigned Budget = 16;
+    if (isUnsignedEntryOrdered(L, UnsignedPred, Start, Limit, SE, Budget)) {
+      ContinuePred = UnsignedPred;
+      FirstIterationGuaranteed = true;
+    }
+  }
   // NE is equivalent to the normalized relational predicate only when the
   // entry order and unit step prove that the IV reaches the limit without
   // passing it. A post-tested skeleton preserves the mandatory first

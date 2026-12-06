@@ -9,12 +9,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
-#include "llvm/Transforms/Jeandle/ConstrainedMainChecks.h"
-#include "llvm/Transforms/Jeandle/CheckReadiness.h"
-#include "llvm/Transforms/Jeandle/CheckFacts.h"
-#include "llvm/Transforms/Jeandle/InvariantTypeCheckOptimization.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/GuardUtils.h"
@@ -27,6 +23,8 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
@@ -38,6 +36,10 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Jeandle/AffineCheckVersioning.h"
 #include "llvm/Transforms/Jeandle/ArrayLengthOptimization.h"
+#include "llvm/Transforms/Jeandle/CheckFacts.h"
+#include "llvm/Transforms/Jeandle/CheckReadiness.h"
+#include "llvm/Transforms/Jeandle/ConstrainedMainChecks.h"
+#include "llvm/Transforms/Jeandle/InvariantTypeCheckOptimization.h"
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Scalar/ConstraintElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -549,6 +551,62 @@ static bool hasConditionalVirtualState(const CallInst &Deopt) {
   });
 }
 
+static bool hasProfiledNullTest(CallInst &Profile, DominatorTree &DT) {
+  if (!Profile.hasOneUse())
+    return false;
+  auto *Guard = dyn_cast<BranchInst>(*Profile.user_begin());
+  if (!Guard || !Guard->isConditional())
+    return false;
+  Value *Object = Profile.getArgOperand(0);
+  // Inlining can make a previously profiled argument a constant.
+  if (isa<Constant>(Object))
+    return false;
+  BasicBlockEdge Success(Guard->getParent(), Guard->getSuccessor(0));
+  unsigned Budget = 64;
+  for (User *U : Object->users()) {
+    if (Budget-- == 0)
+      return false;
+    auto *Cmp = dyn_cast<ICmpInst>(U);
+    if (!Cmp || !Cmp->isEquality() || Cmp->use_empty())
+      continue;
+    Value *Other = Cmp->getOperand(Cmp->getOperand(0) == Object ? 1 : 0);
+    if (isa<ConstantPointerNull>(Other) &&
+        DT.dominates(Success, Cmp->getParent()))
+      return true;
+  }
+  return false;
+}
+
+static bool resolveArgumentNullProfiles(Function &F,
+                                        FunctionAnalysisManager &FAM) {
+  Function *Marker =
+      F.getParent()->getFunction("jeandle.argument.null.profile");
+  if (!Marker || Marker->use_empty())
+    return false;
+  bool Changed = false;
+  for (Instruction &I : make_early_inc_range(instructions(F))) {
+    auto *Profile = dyn_cast<CallInst>(&I);
+    if (!Profile || Profile->getCalledFunction() != Marker)
+      continue;
+    // Only materialize the pre-call guard when a dominated null test can use
+    // it. An opaque call on its own provides no use for the speculative fact.
+    IRBuilder<> B(Profile);
+    Value *Expected = B.getTrue();
+    auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    if (cast<ConstantInt>(Profile->getArgOperand(3))->isOne() &&
+        hasProfiledNullTest(*Profile, DT)) {
+      Value *Object = Profile->getArgOperand(0);
+      Expected = cast<ConstantInt>(Profile->getArgOperand(1))->isOne()
+                     ? B.CreateIsNotNull(Object)
+                     : B.CreateIsNull(Object);
+    }
+    Profile->replaceAllUsesWith(Expected);
+    Profile->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
 // Drop widening permissions that have no useful check left or would prevent
 // conditional virtual state from being represented by PEA. Keep permissions
 // visible until here: adding them after frame-state simplification could
@@ -558,7 +616,7 @@ PreservedAnalyses CheckPreparation::run(Function &F,
   if (F.isDeclaration() || !F.getParent()->getNamedMetadata(
                                jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
-  bool Changed = false;
+  bool Changed = resolveArgumentNullProfiles(F, FAM);
   for (BasicBlock &BB : F) {
     auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
     Value *Condition, *WC;

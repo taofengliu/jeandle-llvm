@@ -73,6 +73,7 @@
 #include "llvm/IR/Jeandle/VMCallback.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -331,6 +332,24 @@ static void recordInlineResult(const jeandle::VMCallbacks &VC,
   (void)Recorded;
 }
 
+static SmallVector<WeakTrackingVH, 2> findArgumentNullProfiles(CallBase &Call,
+                                                               int BCI) {
+  SmallVector<WeakTrackingVH, 2> Profiles;
+  for (BasicBlock *BB = Call.getParent(), *Pred = BB->getSinglePredecessor();
+       Pred; BB = Pred, Pred = BB->getSinglePredecessor()) {
+    auto *Br = dyn_cast<BranchInst>(Pred->getTerminator());
+    if (!Br || !Br->isConditional() || Br->getSuccessor(0) != BB)
+      break;
+    auto *Profile = dyn_cast<CallInst>(Br->getCondition());
+    Function *Marker = Profile ? Profile->getCalledFunction() : nullptr;
+    if (!Marker || Marker->getName() != "jeandle.argument.null.profile" ||
+        cast<ConstantInt>(Profile->getArgOperand(2))->getSExtValue() != BCI)
+      break;
+    Profiles.push_back(Profile);
+  }
+  return Profiles;
+}
+
 InlineRoundResult JeandleInliner::runInlineRound(
     Module &M, ModuleAnalysisManager &MAM,
     SmallVectorImpl<JeandleInlineScope> &InlineScopes) {
@@ -493,6 +512,7 @@ InlineRoundResult JeandleInliner::runInlineRound(
                            &FAM.getResult<BlockFrequencyAnalysis>(*Callee));
 
     bool DisableAnchors = Callee->hasFnAttribute("jeandle-anchor-absorption-disabled");
+    auto NullProfiles = findArgumentNullProfiles(*CB, BCI);
     InlineResult IR = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                      &GetAAR(*Caller), /*InsertLifetime=*/true);
     if (!IR.isSuccess()) {
@@ -506,6 +526,10 @@ InlineRoundResult JeandleInliner::runInlineRound(
                          jeandle::JeandleInlineReason::LLVMInlineFailed);
       continue;
     } else {
+      for (const WeakTrackingVH &Handle : NullProfiles)
+        if (auto *Profile = dyn_cast_or_null<CallInst>(Handle))
+          Profile->setArgOperand(3,
+                                 ConstantInt::getTrue(Profile->getContext()));
       if (DisableAnchors)
         Caller->addFnAttr("jeandle-anchor-absorption-disabled");
 #ifndef NDEBUG
