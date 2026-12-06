@@ -901,14 +901,11 @@ buildStripMinePlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
                       << ": no backedge poll\n");
     return std::nullopt;
   }
-  jeandle::AncestorPollRequirements AncestorRequirements =
-      jeandle::computeAncestorPollRequirements(*L, LI, DT, SE);
-  for (CallInst *P : Polls)
-    if (AncestorRequirements.isRequired(*P, DT)) {
-      LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                        << ": backedge poll required by an ancestor loop\n");
-      return std::nullopt;
-    }
+  if (jeandle::containsAncestorRequiredPoll(*L, Polls, LI, DT, SE)) {
+    LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
+                      << ": backedge poll required by an ancestor loop\n");
+    return std::nullopt;
+  }
 
   // Select the poll closest to the latch on the dominator chain, and the last
   // poll in that block. This is independent of Loop::blocks() traversal order

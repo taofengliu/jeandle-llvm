@@ -19,7 +19,6 @@
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/Analysis/MustExecute.h"
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
@@ -28,6 +27,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
@@ -404,6 +404,8 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
   auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+  const auto *Callbacks = jeandle::getVMCallbacks();
+  DenseMap<Value *, bool> ArrayTypes;
   bool Changed = false;
   // Visit inner loops first so a length may subsequently move past an outer
   // loop as well. Neither motion nor CSE changes CFG or array identity.
@@ -422,9 +424,21 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
         if (!L->isLoopInvariant(Array) ||
             !jeandle::knownDefinedNonNull(Array, InsertPt, DT, AC, LI))
           continue;
-        // This JavaOp's receiver denotes a live Java array. On the proven
-        // defined, nonnull entry, reading its immutable header cannot throw,
-        // even if an earlier call prevents the original access from executing.
+        // A type check inside the loop may guard the only use as an array.
+        // Speculation requires an array type independent of that guard.
+        if (!isGuaranteedToExecuteForEveryIteration(CI, L)) {
+          if (!Callbacks || !Callbacks->IsSubtype ||
+              !Callbacks->ElementBasicTypeOfArrayKlass)
+            continue;
+          auto [It, Inserted] = ArrayTypes.try_emplace(Array, false);
+          if (Inserted) {
+            auto Type = jeandle::getJavaType(Array, nullptr, nullptr, nullptr);
+            It->second = jeandle::elementTypeForArrayKlass(Type.Klass) !=
+                         jeandle::JBasicType::Count;
+          }
+          if (!It->second)
+            continue;
+        }
         CI->moveBefore(InsertPt->getIterator());
         Changed = true;
       }

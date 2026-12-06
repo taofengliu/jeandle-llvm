@@ -87,7 +87,10 @@ Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
     : SI(Ctx, /*DebugLogging=*/false) {
   SI.registerCallbacks(PIC, &MAM);
 
-  PassBuilder PB(TM, PipelineTuningOptions(), std::nullopt, &PIC);
+  PipelineTuningOptions Tuning;
+  // HotSpot installs one function per object and handles its code cache layout.
+  Tuning.CallGraphProfile = false;
+  PassBuilder PB(TM, Tuning, std::nullopt, &PIC);
 
   // Register all the basic analyses with the managers.
   PB.registerModuleAnalyses(MAM);

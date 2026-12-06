@@ -623,6 +623,7 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
           "loop_constrainer.loop.clone"))
     return std::nullopt;
   unsigned Size = 0;
+  uint64_t StateOperands = 0;
   for (BasicBlock *BB : L->blocks()) {
     if (BB->isEHPad() || BB->hasAddressTaken())
       return std::nullopt;
@@ -631,9 +632,15 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
           I.getType()->isTokenTy())
         return Miss("LoopBudget",
                     "loop size or instruction shape prevents versioning");
-      if (auto *CB = dyn_cast<CallBase>(&I))
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (CB->cannotDuplicate() || CB->isConvergent())
           return std::nullopt;
+        // A single cloned safepoint may carry several inlined Java frames.
+        StateOperands += CB->getNumTotalBundleOperands();
+        if (StateOperands > 4096)
+          return Miss("StateBudget",
+                      "loop operand bundles exceed clone budget");
+      }
     }
   }
   auto Bounds = L->getBounds(SE);
@@ -1178,6 +1185,13 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   if (WidenCheckedIndices)
     widenCheckedIndexUses(Plan, Ranges, SE);
   removeProvedConditions(Plan);
+  // The successful signed endpoint guard bounds Init + Trips * Step. Every
+  // controller update lies between Init and that endpoint, including the
+  // update used by the final latch test. Preserve this fact for strip mining.
+  Value *Next = Plan.IV->getIncomingValueForBlock(L->getLoopLatch());
+  if (ICmpInst::isSigned(Plan.Predicate) &&
+      jeandle::getConstantAddStep(Next, Plan.IV) == Plan.Step)
+    cast<BinaryOperator>(Next)->setHasNoSignedWrap(true);
   addStringMetadataToLoop(L, VersionedMD, 1);
   addStringMetadataToLoop(Slow, VersionedMD, 1);
   DT.recalculate(*L->getHeader()->getParent());

@@ -1,11 +1,11 @@
-; RUN: opt -passes='jeandle-array-length-optimization' -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='jeandle-array-length-optimization' -jeandle-vm-callback-log=%S/Inputs/array-length.cblog -verify-each -S %s | FileCheck %s
 
 declare i32 @jeandle.arraylength(ptr addrspace(1)) nounwind
 declare void @opaque(ptr addrspace(1))
 
 ; A defined nonnull Java array has an immutable, safe-to-read length even
 ; when a preceding Java call does not return or the access is conditional.
-define i32 @conditional_safe_header(ptr addrspace(1) noundef nonnull %a, i32 %n, i1 %use) {
+define i32 @conditional_safe_header(ptr addrspace(1) noundef nonnull "java-klass"="12345" %a, i32 %n, i1 %use) {
 ; CHECK-LABEL: define i32 @conditional_safe_header(
 ; CHECK: entry:
 ; CHECK-NEXT: %length = call i32 @jeandle.arraylength
@@ -170,19 +170,18 @@ exit:
   ret void
 }
 
-; The Java heap receiver contract plus defined nonnull entry permits a
-; conditional immutable header read before the loop.
-define void @conditional_nonnull(ptr addrspace(1) noundef nonnull %a, i1 %access) {
+; A nonnull Object can pass through the preheader without passing the
+; array type check guarding its first use as an array.
+define void @conditional_nonnull(ptr addrspace(1) noundef nonnull "java-klass"="54321" %a, i1 %is_array) {
 ; CHECK-LABEL: define void @conditional_nonnull(
 ; CHECK: entry:
-; CHECK-NEXT: %length = call i32 @jeandle.arraylength
 ; CHECK-NEXT: br label %loop
 ; CHECK: read:
-; CHECK-NEXT: br label %loop
+; CHECK-NEXT: %length = call i32 @jeandle.arraylength
 entry:
   br label %loop
 loop:
-  br i1 %access, label %read, label %exit
+  br i1 %is_array, label %read, label %exit
 read:
   %length = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
   br label %loop

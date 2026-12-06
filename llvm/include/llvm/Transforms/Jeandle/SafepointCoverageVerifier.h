@@ -15,6 +15,9 @@
 
 namespace llvm {
 
+class Loop;
+class ScalarEvolution;
+
 /// Checks that every backedge path in a compiled Java method reaches a
 /// safepoint or that the loop has a finite bound accepted by the poll
 /// elimination policy. Like SafepointIRVerifier, this is a diagnostic gate,
@@ -23,6 +26,10 @@ class SafepointCoverageVerifier
     : public PassInfoMixin<SafepointCoverageVerifier> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+
+  static bool isEnabledFor(Function &F);
+  static void verifyLoops(Function &F, ArrayRef<Loop *> Loops,
+                          ScalarEvolution &SE);
 };
 
 namespace jeandle {

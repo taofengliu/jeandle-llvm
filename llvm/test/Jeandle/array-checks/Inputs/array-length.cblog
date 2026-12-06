@@ -1,0 +1,6 @@
+IsInterface 12345 = false
+GetSecondarySupers 12345 = []
+ElementBasicTypeOfArrayKlass 12345 = 4
+IsInterface 54321 = false
+GetSecondarySupers 54321 = []
+ElementBasicTypeOfArrayKlass 54321 = 9

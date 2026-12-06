@@ -1,5 +1,7 @@
 ; RUN: opt -passes='function(jeandle-null-check-elimination)' -verify-each -S %s | FileCheck %s
 
+; RUN: sed '/%b = phi ptr/s/%b, %latch/%first, %latch/' %s | opt -passes=jeandle-null-check-elimination -verify-each -S | FileCheck %s --check-prefix=OVERLAP
+
 ; RUN: sed '/^!java-method-compilation/d' %s | opt -passes='function(jeandle-null-check-elimination)' -verify-each -S | FileCheck %s --check-prefix=NOJAVA
 
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
@@ -302,17 +304,23 @@ exit:
 
 !java-method-compilation = !{}
 
-; Two plans can share an original edge: threading the header check first
-; changes the success edge of the latch check. The second plan must be skipped.
+; The header carries its last checked pointer over the latch. Keep that PHI
+; while threading the other check. With a fresh entry value on the same
+; backedge, both plans are eligible and the first split invalidates the second.
 define void @overlapping_checks(ptr %first, ptr %slot, i1 %which, i1 %done) {
 ; CHECK-LABEL: define void @overlapping_checks(
-; CHECK: fast:
-; CHECK-NEXT: br label %latch
-; CHECK: latch:
-; CHECK: br i1 %latch.empty, label %exit, label %latch.split
-; CHECK: latch.split:
-; CHECK-NOT: icmp
-; CHECK: br label %body
+; CHECK: %b = phi ptr [ %first, %entry ], [ %b, %latch ], [ %b, %fast.split ]
+; CHECK: fast.split:
+; CHECK-NEXT: br label %header
+; CHECK: br i1 %latch.empty, label %exit, label %header
+; OVERLAP-LABEL: define void @overlapping_checks(
+; OVERLAP: fast:
+; OVERLAP-NEXT: br label %latch
+; OVERLAP: latch:
+; OVERLAP: br i1 %latch.empty, label %exit, label %latch.split
+; OVERLAP: latch.split:
+; OVERLAP-NOT: icmp
+; OVERLAP: br label %body
 entry:
   %empty = icmp eq ptr %first, null
   br i1 %empty, label %exit, label %header

@@ -317,6 +317,7 @@ MODULE_PASS_WITH_PARAMS(
 MODULE_PASS_WITH_PARAMS(
     "jeandle", "", [&](JeandlePipelineParams P) {
       setupOptionsForPipelineAlias(PTO, P.Level);
+      SaveAndRestore<bool> DisableCGProfile(PTO.CallGraphProfile, false);
       return jeandle::Pipeline::buildJeandlePipeline(*this, P.Level, P.Mode);
     },
     parseJeandlePipelineParams, "O0;O1;O2;O3;Os;Oz;method;stub")

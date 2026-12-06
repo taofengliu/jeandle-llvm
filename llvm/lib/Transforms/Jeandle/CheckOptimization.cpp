@@ -109,12 +109,8 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
         ArrayAccess |= I.getMetadata("jeandle.array.access") != nullptr;
         if (auto *Load = dyn_cast<LoadInst>(&I)) {
           LeafTraversal &= Load->isUnordered();
-        } else if (auto *CB = dyn_cast<CallBase>(&I)) {
-          auto *Callee = CB->getCalledFunction();
-          LeafTraversal &= isa<CallInst>(CB) && Callee &&
-                           Callee->getName() == "jeandle.safepoint_poll";
         } else {
-          LeafTraversal &= !I.mayHaveSideEffects() &&
+          LeafTraversal &= !isa<CallBase>(I) && !I.mayHaveSideEffects() &&
                            !I.mayReadOrWriteMemory();
         }
       }
@@ -131,8 +127,8 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
       continue;
     // A short runtime loop otherwise pays for both unroll dispatch and an
     // epilogue after its checks have disappeared. Non-counted read-only
-    // traversals can instead share invariant loads across two iterations;
-    // the standard unroller owns legality, early exits and poll duplication.
+    // traversals can share invariant loads across two iterations. Leave
+    // traversals with surviving polls to the standard unroller's cost model.
     SmallVector<Metadata *, 8> MDs(1, nullptr);
     if (ID)
       append_range(MDs, drop_begin(ID->operands()));
@@ -346,7 +342,10 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
       }
       for (Use &U : I.uses()) {
         auto *User = dyn_cast<Instruction>(U.getUser());
-        if (User && User->getParent() == &BB)
+        // A PHI uses its operand on the incoming edge. A value computed in
+        // this block can feed its own loop's next iteration, even when the
+        // PHI is also in this block. Bypassing it would skip the recurrence.
+        if (User && User->getParent() == &BB && !isa<PHINode>(User))
           continue;
         auto *Phi = dyn_cast<PHINode>(User);
         if (!Phi || Phi->getIncomingBlock(U) != &BB ||

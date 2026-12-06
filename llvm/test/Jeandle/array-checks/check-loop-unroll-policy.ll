@@ -4,7 +4,7 @@
 ; Runtime unrolling adds a dispatch and remainder to a short checked access
 ; after its checks have been hoisted. Keep constant/full and explicit policies.
 ; Pointer traversal has no runtime count to dispatch on; a bounded two-copy
-; unroll can share invariant loads while preserving all early exits and polls.
+; unroll can share invariant loads when there is no surviving poll to copy.
 
 declare void @jeandle.safepoint_poll()
 declare void @unknown()
@@ -108,13 +108,34 @@ loop:
   br label %latch
 latch:
   %next = add i32 %i, 1
-  call void @jeandle.safepoint_poll()
   %link = load ptr, ptr %node
   %more = icmp ne ptr %link, null
   br i1 %more, label %loop, label %exit, !prof !2
 exit:
   %result = phi i32 [ 0, %entry ], [ %added, %latch ]
   ret i32 %result
+}
+
+define i32 @descending_with_poll(ptr %array, i32 %start, i32 %end, i32 %offset) {
+; CHECK-LABEL: define i32 @descending_with_poll(
+; CHECK: call void @jeandle.safepoint_poll()
+; CHECK: br i1 %again, label %loop, label %exit, !prof
+; CHECK-NOT: !llvm.loop
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ %start, %entry ], [ %next, %loop ]
+  %sum = phi i32 [ 0, %entry ], [ %added, %loop ]
+  %index = add i32 %i, %offset
+  %ptr = getelementptr i32, ptr %array, i32 %index
+  %value = load atomic i32, ptr %ptr unordered, align 4, !jeandle.array.access !0
+  %added = add i32 %sum, %value
+  call void @jeandle.safepoint_poll()
+  %next = add i32 %i, -2
+  %again = icmp sgt i32 %next, %end
+  br i1 %again, label %loop, label %exit, !prof !2
+exit:
+  ret i32 %added
 }
 
 define i32 @short_traversal(ptr %a, ptr %head, i32 %n) {
