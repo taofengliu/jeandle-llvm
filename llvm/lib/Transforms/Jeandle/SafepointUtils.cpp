@@ -230,64 +230,6 @@ bool llvm::jeandle::hasGuaranteedCallCoverage(Loop &L, DominatorTree &DT) {
   return false;
 }
 
-llvm::jeandle::LoopSafepointFacts
-llvm::jeandle::LoopSafepointFacts::get(Loop &L, LoopInfo &LI, DominatorTree &DT,
-                                       ScalarEvolution &SE) {
-  LoopSafepointFacts Facts = get(L, SE);
-  BasicBlock *Latch = L.getLoopLatch();
-  if (!Latch)
-    return Facts;
-
-  for (BasicBlock *BB : L.blocks()) {
-    if (!DT.dominates(BB, Latch))
-      continue;
-    for (Instruction &I : *BB) {
-      Facts.HasGuaranteedCallCoverage |= isSafepoint(I) && !isSafepointPoll(I);
-      Facts.HasOwnDominatingPoll |=
-          LI.getLoopFor(BB) == &L && isSafepointPoll(I);
-    }
-  }
-  return Facts;
-}
-
-bool jeandle::AncestorPollRequirements::isRequired(const CallInst &Poll,
-                                                   DominatorTree &DT) const {
-  if (AnyLatchlessUncoveredAncestor)
-    return true;
-  return llvm::any_of(Latches, [&](BasicBlock *Latch) {
-    return DT.dominates(Poll.getParent(), Latch);
-  });
-}
-
-llvm::jeandle::AncestorPollRequirements
-llvm::jeandle::computeAncestorPollRequirements(Loop &L, LoopInfo &LI,
-                                               DominatorTree &DT,
-                                               ScalarEvolution &SE) {
-  AncestorPollRequirements Requirements;
-  for (Loop *Ancestor = L.getParentLoop(); Ancestor;
-       Ancestor = Ancestor->getParentLoop()) {
-    LoopSafepointFacts Facts = LoopSafepointFacts::get(*Ancestor, LI, DT, SE);
-    // A maximum backedge count strictly below INT_MAX exempts an ancestor only
-    // when strip mining is disabled, matching deleteLoopPolls and the coverage
-    // verifier: only then does the loop drop all its own polls, so it need not
-    // depend on descendant polls either. With strip mining enabled such a loop
-    // still keeps (or receives) a poll, and exempting it could let a relocated
-    // descendant poll leave its backedge path uncovered.
-    if (Facts.IsWithinBudget ||
-        (!isStripMiningEnabled() && Facts.IsIntCountedEquivalent) ||
-        Facts.HasGuaranteedCallCoverage || Facts.HasOwnDominatingPoll)
-      continue;
-
-    BasicBlock *Latch = Ancestor->getLoopLatch();
-    if (!Latch) {
-      Requirements.AnyLatchlessUncoveredAncestor = true;
-      break;
-    }
-    Requirements.Latches.push_back(Latch);
-  }
-  return Requirements;
-}
-
 // ===--------------------------------------------------------------------===//
 // Loop coverage analysis (C2 PhaseIdealLoop::check_safepts /
 // remove_safepoints). Pure analysis: computes each loop's coverage state
@@ -323,13 +265,9 @@ CallInst *firstPollInBlock(BasicBlock *BB) {
 // tag the closest-to-latch sub-loop poll on each path required.
 void allpathsMarkRequired(Loop &L, LoopInfo &LI,
                           jeandle::RequiredPolls &Required) {
-  BasicBlock *Latch = L.getLoopLatch();
-  if (!Latch)
-    return;
   SmallVector<BasicBlock *, 8> Stack;
-  SmallPtrSet<BasicBlock *, 16> Visited;
-  Stack.push_back(Latch);
-  Visited.insert(Latch);
+  L.getLoopLatches(Stack);
+  SmallPtrSet<BasicBlock *, 16> Visited(Stack.begin(), Stack.end());
   while (!Stack.empty()) {
     BasicBlock *BB = Stack.pop_back_val();
     if (blockHasDeoptCall(BB))
@@ -341,6 +279,8 @@ void allpathsMarkRequired(Loop &L, LoopInfo &LI,
         Required.insert(P);
       continue;
     }
+    if (BB == L.getHeader())
+      continue;
     for (BasicBlock *Pred : predecessors(BB))
       if (L.contains(Pred) && Visited.insert(Pred).second)
         Stack.push_back(Pred);
@@ -365,17 +305,8 @@ void llvm::jeandle::analyzeLoop(Loop &L, LoopInfo &LI, DominatorTree &DT,
                                 RequiredPolls &Required) {
   BasicBlock *Latch = L.getLoopLatch();
   if (!Latch) {
-    // A multi-latch loop cannot select one keeper that covers every backedge.
-    // Its own polls are never deleted, and conservatively protecting every
-    // descendant poll prevents an inner finite loop from removing coverage that
-    // one of those backedges depends on.
-    for (BasicBlock *BB : L.blocks()) {
-      if (LI.getLoopFor(BB) == &L)
-        continue;
-      for (Instruction &I : *BB)
-        if (jeandle::isSafepointPoll(I))
-          Required.insert(cast<CallInst>(&I));
-    }
+    // Each backedge can depend on a different descendant poll.
+    allpathsMarkRequired(L, LI, Required);
     return;
   }
   bool HasCall = false;
@@ -425,6 +356,26 @@ void llvm::jeandle::analyzeLoop(Loop &L, LoopInfo &LI, DominatorTree &DT,
     else
       allpathsMarkRequired(L, LI, Required);
   }
+}
+
+bool llvm::jeandle::containsAncestorRequiredPoll(Loop &L,
+                                                 ArrayRef<CallInst *> Polls,
+                                                 LoopInfo &LI,
+                                                 DominatorTree &DT,
+                                                 ScalarEvolution &SE) {
+  // Choose keepers from the unmodified CFG. Sibling deletion or relocation
+  // plans must agree on the surviving poll when either could cover a backedge.
+  RequiredPolls Required;
+  SmallPtrSet<Loop *, 8> HasSfpt;
+  for (Loop *Ancestor = L.getParentLoop(); Ancestor;
+       Ancestor = Ancestor->getParentLoop()) {
+    LoopSafepointFacts Facts = LoopSafepointFacts::get(*Ancestor, SE);
+    if (Facts.IsWithinBudget ||
+        (!isStripMiningEnabled() && Facts.IsIntCountedEquivalent))
+      continue;
+    analyzeLoop(*Ancestor, LI, DT, HasSfpt, Required);
+  }
+  return llvm::any_of(Polls, [&](CallInst *P) { return Required.contains(P); });
 }
 
 // Phase 2 keeper selection (C2 remove_safepoints keep_one idom-path keeper).

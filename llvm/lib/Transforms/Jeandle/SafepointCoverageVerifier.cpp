@@ -118,18 +118,16 @@ SafepointCoverageCheck llvm::jeandle::getSafepointCoverageCheck() {
   return CoverageCheck;
 }
 
+bool SafepointCoverageVerifier::isEnabledFor(Function &F) {
+  return CoverageCheck != SafepointCoverageCheck::Off &&
+         !F.getParent()->getNamedMetadata(
+             jeandle::Metadata::SkipSafepointCoverageVerifier) &&
+         jeandle::isRootJavaMethodFunction(F);
+}
+
 PreservedAnalyses SafepointCoverageVerifier::run(Function &F,
                                                  FunctionAnalysisManager &AM) {
-  // The verifier is a backstop for normal Java-method compilations. A module
-  // carrying the skip-safepoint-coverage-verifier named metadata opts out —
-  // this is set only for compilation paths with different safepoint semantics
-  // (e.g. intrinsic lowering / runtime stubs), not for every Java method.
-  if (F.getParent()->getNamedMetadata(
-          jeandle::Metadata::SkipSafepointCoverageVerifier))
-    return PreservedAnalyses::all();
-
-  if (CoverageCheck == SafepointCoverageCheck::Off ||
-      !jeandle::isRootJavaMethodFunction(F))
+  if (!isEnabledFor(F))
     return PreservedAnalyses::all();
 
   auto &LI = AM.getResult<LoopAnalysis>(F);
@@ -140,10 +138,15 @@ PreservedAnalyses SafepointCoverageVerifier::run(Function &F,
     return PreservedAnalyses::all();
   }
 
-  auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+  verifyLoops(F, LI.getLoopsInPreorder(),
+              AM.getResult<ScalarEvolutionAnalysis>(F));
+  return PreservedAnalyses::all();
+}
 
+void SafepointCoverageVerifier::verifyLoops(Function &F, ArrayRef<Loop *> Loops,
+                                            ScalarEvolution &SE) {
   bool Broken = false;
-  for (Loop *L : LI.getLoopsInPreorder()) {
+  for (Loop *L : Loops) {
     if (isLoopCovered(*L, SE)) {
       LLVM_DEBUG(dbgs() << "  covered: loop " << L->getHeader()->getName()
                         << " in " << F.getName() << "\n");
@@ -157,5 +160,4 @@ PreservedAnalyses SafepointCoverageVerifier::run(Function &F,
 
   if (Broken && CoverageCheck == SafepointCoverageCheck::Fatal)
     report_fatal_error("Jeandle safepoint coverage verification failed");
-  return PreservedAnalyses::all();
 }

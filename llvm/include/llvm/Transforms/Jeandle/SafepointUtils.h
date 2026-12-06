@@ -12,6 +12,7 @@
 #define LLVM_TRANSFORMS_JEANDLE_SAFEPOINTUTILS_H
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include <cstdint>
@@ -49,12 +50,8 @@ bool backedgeCountProvablyLessThan(Loop &L, uint64_t ExclusiveLimit,
 struct LoopSafepointFacts {
   bool IsWithinBudget = false;
   bool IsIntCountedEquivalent = false;
-  bool HasGuaranteedCallCoverage = false;
-  bool HasOwnDominatingPoll = false;
 
   static LoopSafepointFacts get(Loop &L, ScalarEvolution &SE);
-  static LoopSafepointFacts get(Loop &L, LoopInfo &LI, DominatorTree &DT,
-                                ScalarEvolution &SE);
 };
 
 // A guaranteed-safepoint call in a block dominating the latch is reached on
@@ -65,21 +62,11 @@ bool hasGuaranteedCallCoverage(Loop &L, DominatorTree &DT);
 bool isEmptyLoopPollDeletionCandidate(Loop &L, LoopInfo &LI, DominatorTree &DT,
                                       ScalarEvolution &SE);
 
-// The ancestor-chain verdict for a loop's polls, computed once per loop
-// instead of once per poll (the ancestors and their facts do not change
-// across a loop's polls). A poll in the loop is required iff some uncovered
-// ancestor has no latch, or the poll's block dominates an uncovered
-// ancestor's latch.
-struct AncestorPollRequirements {
-  bool AnyLatchlessUncoveredAncestor = false;
-  SmallVector<BasicBlock *, 4> Latches;
-
-  bool isRequired(const CallInst &Poll, DominatorTree &DT) const;
-};
-
-AncestorPollRequirements computeAncestorPollRequirements(Loop &L, LoopInfo &LI,
-                                                         DominatorTree &DT,
-                                                         ScalarEvolution &SE);
+// Whether removing or relocating these polls would discard a keeper selected
+// for a backedge of a surviving ancestor of L.
+bool containsAncestorRequiredPoll(Loop &L, ArrayRef<CallInst *> Polls,
+                                  LoopInfo &LI, DominatorTree &DT,
+                                  ScalarEvolution &SE);
 
 using RequiredPolls = SmallPtrSet<CallInst *, 8>;
 

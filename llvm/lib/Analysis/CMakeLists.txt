@@ -167,6 +167,7 @@ add_llvm_component_library(LLVMAnalysis
   Jeandle/PartialEscape.cpp
   Jeandle/PartialEscapeAnalysis.cpp
   Jeandle/PartialEscapeUtils.cpp
+  Jeandle/SafepointAA.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${LLVM_MAIN_INCLUDE_DIR}/llvm/Analysis

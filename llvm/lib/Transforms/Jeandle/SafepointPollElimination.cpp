@@ -11,6 +11,7 @@
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
@@ -26,6 +27,7 @@
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
@@ -324,11 +326,8 @@ buildEmptyLoopPollRemovalPlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
     return std::nullopt;
   // Only ancestors outside the deleted nest can require one of its polls. An
   // ancestor inside the nest disappears in the same transaction.
-  jeandle::AncestorPollRequirements AncestorRequirements =
-      jeandle::computeAncestorPollRequirements(*L, LI, DT, SE);
-  for (CallInst *P : Polls)
-    if (AncestorRequirements.isRequired(*P, DT))
-      return std::nullopt;
+  if (jeandle::containsAncestorRequiredPoll(*L, Polls, LI, DT, SE))
+    return std::nullopt;
 
   SCEVExpander Rewriter(SE, "jeandle-empty-loop-check");
   SmallVector<EmptyLoopExitValueCheck, 2> ExitValues;
@@ -504,6 +503,8 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
     // Deleting one empty region can expose another empty region in its parent.
     // Iterate to a fixpoint; each application strictly removes a loop nest.
+    const bool VerifyCoverage = SafepointCoverageVerifier::isEnabledFor(F);
+    SmallSetVector<Loop *, 8> AffectedAncestors;
     bool Changed = false;
     bool LocalChanged = true;
     while (LocalChanged) {
@@ -524,9 +525,27 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
       for (EmptyLoopPollRemovalPlan &Plan : Plans) {
         if (!Plan.stillStructurallyValid(LI, DT))
           continue;
+        // Removing the nest changes backedge paths only in its ancestors.
+        // A later iteration of the fixpoint may delete an affected ancestor.
+        if (VerifyCoverage) {
+          for (Loop *Nested : Plan.L->getLoopsInPreorder())
+            AffectedAncestors.remove(Nested);
+          for (Loop *Parent = Plan.L->getParentLoop(); Parent;
+               Parent = Parent->getParentLoop())
+            AffectedAncestors.insert(Parent);
+        }
         applyEmptyLoopPollRemovalPlan(Plan, LI, DT, SE);
         Changed = LocalChanged = true;
       }
+    }
+    if (!AffectedAncestors.empty()) {
+      // deleteDeadLoop invalidates counts in the removed nest. Recompute the
+      // enclosing nests' bounds against their final CFG for verification.
+      for (Loop *Ancestor : AffectedAncestors)
+        if (Ancestor->isOutermost())
+          SE.forgetLoop(Ancestor);
+      SafepointCoverageVerifier::verifyLoops(F, AffectedAncestors.getArrayRef(),
+                                             SE);
     }
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }

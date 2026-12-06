@@ -217,4 +217,42 @@ return:
 ; CHECK:         %outer.batch.dist = sub nsw i128
 ; CHECK:         call i128 @llvm.smin.i128
 ; CHECK:         %outer.inner.limit = sub nsw i64 %outer.iv, %outer.batch.chunk
+declare i32 @llvm.umin.i32(i32, i32)
+
+; LFTR can replace the ordered exit of an IRCE main with an equality.
+; The facts establishing the order may guard the minimum's inputs separately.
+define i32 @constrained_main(i32 noundef %n, i32 noundef %length) "java-method" {
+entry:
+  %positive = icmp sgt i32 %n, 0
+  br i1 %positive, label %check.length, label %done
+
+check.length:
+  %nonempty = icmp ne i32 %length, 0
+  br i1 %nonempty, label %prepare, label %done
+
+prepare:
+  %limit = call i32 @llvm.umin.i32(i32 %n, i32 %length)
+  br label %main
+
+main:
+  %i = phi i32 [ 0, %prepare ], [ %next, %main ]
+  %next = add nuw nsw i32 %i, 1
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %next) ]
+  %more = icmp ne i32 %next, %limit
+  br i1 %more, label %main, label %done
+
+done:
+  %result = phi i32 [ 0, %entry ], [ 0, %check.length ], [ %next, %main ]
+  ret i32 %result
+}
+
+; CHECK-LABEL: @constrained_main(
+; CHECK:       main:
+; CHECK-NOT:     call hotspotcc void @jeandle.safepoint_poll
+; CHECK:         %more = icmp ne i32 %next, %outer.inner.limit
+; CHECK:       main.outer:
+; CHECK:         %outer.cond = icmp ult i32 %outer.iv, %limit
+; CHECK:       main.outer.latch:
+; CHECK:         call hotspotcc void @jeandle.safepoint_poll() {{.*}}[ "deopt"(i32 %outer.iv.next)
+
 !java-method-compilation = !{}
