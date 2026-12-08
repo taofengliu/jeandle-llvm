@@ -3,6 +3,8 @@
 ; RUN: opt -S -passes='jeandle<O3>' -jeandle-inline=accessors-only --print-pipeline-passes %s 2>&1 | FileCheck %s --check-prefix=METHOD
 ; RUN: opt -S -passes='jeandle<O3>' -jeandle-pea=false --print-pipeline-passes %s 2>&1 | FileCheck %s --check-prefix=NOPEA
 ; RUN: opt -S -passes='jeandle<O3;method>' --print-pipeline-passes %s 2>&1 | FileCheck %s --check-prefix=METHOD
+; RUN: opt -S -passes='jeandle<O3>' --print-pipeline-passes %s | FileCheck %s --check-prefix=VECTOR --implicit-check-not=sandbox-vectorizer
+; RUN: opt -S -passes='jeandle<O1>' --print-pipeline-passes %s | FileCheck %s --check-prefix=LOW
 ; RUN: opt -S -passes='jeandle<O3;stub>' --print-pipeline-passes %s 2>&1 | FileCheck %s --check-prefix=NOINLINE
 ; RUN: not opt -S -passes='jeandle<O3;bogus>' %s 2>&1 | FileCheck %s --check-prefix=BADPARAM
 ; RUN: not opt -S -passes='jeandle<O2;O3>' %s 2>&1 | FileCheck %s --check-prefix=DUPELEVEL
@@ -30,6 +32,17 @@ entry:
 ; GENERIC: !"CG Profile"
 ; METHOD: jeandle-inline-driver
 ; METHOD: partial-escape-iterative
+; VECTOR: java-operation-lower<phase=1>
+; VECTOR-SAME: vector-combine
+; VECTOR-SAME: loop-vectorize<no-interleave-forced-only;no-vectorize-forced-only;>
+; VECTOR-SAME: slp-vectorizer
+; VECTOR-SAME: vector-combine
+; VECTOR-SAME: load-store-vectorizer
+; VECTOR-SAME: rewrite-statepoints-for-gc
+; LOW: java-operation-lower<phase=1>
+; LOW-NOT: slp-vectorizer
+; LOW-NOT: load-store-vectorizer
+; LOW: rewrite-statepoints-for-gc
 ; NOINLINE-NOT: jeandle-inline-driver
 ; NOINLINE: partial-escape-iterative
 ; NOPEA: jeandle-inline-driver

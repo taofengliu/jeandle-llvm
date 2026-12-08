@@ -20,6 +20,7 @@
 #include "VPlanValue.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/Instruction.h"
@@ -185,24 +186,16 @@ bool VPlanSlp::areVectorizable(ArrayRef<VPValue *> Operands) const {
         return false;
       }
     }
-
-    if (!all_of(Operands, [](VPValue *Op) {
-          return cast<LoadInst>(cast<VPInstruction>(Op)->getUnderlyingInstr())
-              ->isSimple();
-        })) {
-      LLVM_DEBUG(dbgs() << "VPSLP: only simple loads are supported.\n");
-      return false;
-    }
   }
 
-  if (Opcode == Instruction::Store)
-    if (!all_of(Operands, [](VPValue *Op) {
-          return cast<StoreInst>(cast<VPInstruction>(Op)->getUnderlyingInstr())
-              ->isSimple();
-        })) {
-      LLVM_DEBUG(dbgs() << "VPSLP: only simple stores are supported.\n");
-      return false;
-    }
+  if ((Opcode == Instruction::Load || Opcode == Instruction::Store) &&
+      !all_of(Operands, [](VPValue *Op) {
+        return isVectorizableLoadStore(
+            *cast<VPInstruction>(Op)->getUnderlyingInstr());
+      })) {
+    LLVM_DEBUG(dbgs() << "VPSLP: unsupported memory access in bundle.\n");
+    return false;
+  }
 
   return true;
 }

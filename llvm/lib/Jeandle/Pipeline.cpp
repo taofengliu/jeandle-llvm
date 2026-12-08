@@ -63,6 +63,7 @@
 #include "llvm/Transforms/Utils/BreakCriticalEdges.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
+#include "llvm/Transforms/Vectorize/LoadStoreVectorizer.h"
 
 namespace llvm::jeandle {
 
@@ -83,12 +84,18 @@ static cl::opt<InlinePolicy> JeandleInlinePolicy(
                           "Inline accessor methods only"),
                clEnumValN(InlinePolicy::Off, "off", "Disable inlining")));
 
+static bool shouldVectorize(OptimizationLevel Level) {
+  return Level.getSpeedupLevel() > 1 && Level != OptimizationLevel::Oz;
+}
+
 Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
                    PipelineMode Mode)
     : SI(Ctx, /*DebugLogging=*/false) {
   SI.registerCallbacks(PIC, &MAM);
 
   PipelineTuningOptions Tuning;
+  // Match the vectorization policy of opt's jeandle pipeline alias.
+  Tuning.LoopVectorization = Tuning.SLPVectorization = shouldVectorize(Level);
   // HotSpot installs one function per object and handles its code cache layout.
   Tuning.CallGraphProfile = false;
   PassBuilder PB(TM, Tuning, std::nullopt, &PIC);
@@ -461,6 +468,11 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   JavaPB.registerLateLoopOptimizationsEPCallback(
       [](LoopPassManager &LPM, OptimizationLevel) {
         LPM.addPass(UnswitchDeoptExit());
+      });
+  JavaPB.registerVectorizerEndEPCallback(
+      [](FunctionPassManager &FPM, OptimizationLevel Level) {
+        if (shouldVectorize(Level))
+          FPM.addPass(LoadStoreVectorizerPass());
       });
   PM.addPass(JavaPB.buildPerModuleDefaultPipeline(Level));
   // Second LibmIdentityFolding run: catch dpow exponents the O3 pipeline

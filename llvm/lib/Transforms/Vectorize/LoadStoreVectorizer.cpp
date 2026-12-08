@@ -71,6 +71,7 @@
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -195,7 +196,8 @@ Instruction *propagateMetadata(Instruction *I, const Chain &C) {
 
 bool isInvariantLoad(const Instruction *I) {
   const LoadInst *LI = dyn_cast<LoadInst>(I);
-  return LI != nullptr && LI->hasMetadata(LLVMContext::MD_invariant_load);
+  return LI && LI->isSimple() &&
+         LI->hasMetadata(LLVMContext::MD_invariant_load);
 }
 
 /// Reorders the instructions that I depends on (the instructions defining its
@@ -1117,6 +1119,11 @@ bool Vectorizer::vectorizeChain(Chain &C) {
   // VecTy is a power of 2 and 1 byte at smallest, but VecElemTy may be smaller
   // than 1 byte (e.g. VecTy == <32 x i1>).
   unsigned NumElem = 8 * ChainBytes / DL.getTypeSizeInBits(VecElemTy);
+  // Coalescing redundant scalar loads does not widen memory. Keep their
+  // original ordering if the chain contains an atomic load.
+  if (NumElem == 1 &&
+      any_of(C, [](const ChainElem &E) { return E.Inst->isAtomic(); }))
+    return false;
   Type *VecTy = FixedVectorType::get(VecElemTy, NumElem);
 
   Align Alignment = getLoadStoreAlignment(C[0].Inst);
@@ -1303,8 +1310,9 @@ bool Vectorizer::isSafeToMove(
     if (!I->mayReadOrWriteMemory())
       continue;
 
-    // Loads can be reordered with other loads.
-    if (IsLoadChain && isa<LoadInst>(I))
+    // Unordered loads do not clobber a load chain. Ordered loads can also
+    // synchronize accesses to other locations.
+    if (IsLoadChain && !I->mayWriteToMemory())
       continue;
 
     // Stores can be sunk below invariant loads.
@@ -1713,18 +1721,16 @@ Vectorizer::collectEquivalenceClasses(BasicBlock::iterator Begin,
   for (Instruction &I : make_range(Begin, End)) {
     auto *LI = dyn_cast<LoadInst>(&I);
     auto *SI = dyn_cast<StoreInst>(&I);
-    if (!LI && !SI)
+    if (!isVectorizableLoadStore(I))
       continue;
 
-    if ((LI && !LI->isSimple()) || (SI && !SI->isSimple()))
+    Type *Ty = getLoadStoreType(&I);
+    if (isa<ScalableVectorType>(Ty) ||
+        !VectorType::isValidElementType(Ty->getScalarType()))
       continue;
 
     if ((LI && !TTI.isLegalToVectorizeLoad(LI)) ||
         (SI && !TTI.isLegalToVectorizeStore(SI)))
-      continue;
-
-    Type *Ty = getLoadStoreType(&I);
-    if (!VectorType::isValidElementType(Ty->getScalarType()))
       continue;
 
     // Skip weird non-byte sizes. They probably aren't worth the effort of

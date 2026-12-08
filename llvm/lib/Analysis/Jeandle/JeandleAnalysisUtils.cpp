@@ -11,9 +11,46 @@
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
+#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
+
+static cl::opt<bool> VectorizeAtomicUnordered(
+    "vectorize-atomic-unordered", cl::Hidden, cl::init(true),
+    cl::desc("Allow vectorizers to widen non-volatile unordered atomic loads "
+             "and stores into non-atomic vector memory operations"));
+
+bool llvm::isVectorizableLoadStoreType(const Instruction &I) {
+  // HotSpot records one root per stack-map location. A vector of oops would
+  // put several roots in one location, and integerizing it would hide every
+  // root from statepoint liveness.
+  if (!jeandle::isJavaOopType(getLoadStoreType(&I)->getScalarType()))
+    return true;
+  const Function *F = I.getFunction();
+  return !F->hasGC() || !jeandle::isJeandleGC(F->getGC());
+}
+
+bool llvm::isVectorizableLoadStore(const Instruction &I) {
+  if (auto *LI = dyn_cast<LoadInst>(&I))
+    return (VectorizeAtomicUnordered ? LI->isUnordered() : LI->isSimple()) &&
+           isVectorizableLoadStoreType(I);
+  if (auto *SI = dyn_cast<StoreInst>(&I))
+    return (VectorizeAtomicUnordered ? SI->isUnordered() : SI->isSimple()) &&
+           isVectorizableLoadStoreType(I);
+  return false;
+}
+
+// HotSpot's compressed-oop encoding and decoding operate on scalar references.
+bool llvm::jeandle::isScalarOopCast(const Instruction &I) {
+  auto *Cast = dyn_cast<AddrSpaceCastInst>(&I);
+  return Cast && jeandle::isJavaOopType(Cast->getSrcTy()) &&
+         jeandle::isJavaOopType(Cast->getDestTy()) &&
+         I.getFunction()->hasGC() &&
+         jeandle::isJeandleGC(I.getFunction()->getGC());
+}
 
 /// LazyValueInfo-backed null-edge oracle. This fork's getPredicateOnEdge
 /// returns a Constant*: the constant result of the comparison, or nullptr when

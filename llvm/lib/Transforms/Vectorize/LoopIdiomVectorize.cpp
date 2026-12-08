@@ -66,6 +66,7 @@
 
 #include "llvm/Transforms/Vectorize/LoopIdiomVectorize.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/LoopPass.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/Dominators.h"
@@ -150,7 +151,7 @@ private:
   bool recognizeByteCompare();
 
   Value *expandFindMismatch(IRBuilder<> &Builder, DomTreeUpdater &DTU,
-                            GetElementPtrInst *GEPA, GetElementPtrInst *GEPB,
+                            LoadInst *LoadA, LoadInst *LoadB,
                             Instruction *Index, Value *Start, Value *MaxLen);
 
   Value *createMaskedFindMismatch(IRBuilder<> &Builder, DomTreeUpdater &DTU,
@@ -162,9 +163,9 @@ private:
                                       GetElementPtrInst *GEPB, Value *ExtStart,
                                       Value *ExtEnd);
 
-  void transformByteCompare(GetElementPtrInst *GEPA, GetElementPtrInst *GEPB,
-                            PHINode *IndPhi, Value *MaxLen, Instruction *Index,
-                            Value *Start, bool IncIdx, BasicBlock *FoundBB,
+  void transformByteCompare(LoadInst *LoadA, LoadInst *LoadB, PHINode *IndPhi,
+                            Value *MaxLen, Instruction *Index, Value *Start,
+                            bool IncIdx, BasicBlock *FoundBB,
                             BasicBlock *EndBB);
 
   bool recognizeFindFirstByte();
@@ -375,7 +376,7 @@ bool LoopIdiomVectorize::recognizeByteCompare() {
 
   LoadInst *LoadAI = cast<LoadInst>(LoadA);
   LoadInst *LoadBI = cast<LoadInst>(LoadB);
-  if (!LoadAI->isSimple() || !LoadBI->isSimple())
+  if (!isVectorizableLoadStore(*LoadAI) || !isVectorizableLoadStore(*LoadBI))
     return false;
 
   GetElementPtrInst *GEPA = dyn_cast<GetElementPtrInst>(A);
@@ -448,8 +449,8 @@ bool LoopIdiomVectorize::recognizeByteCompare() {
 
   // The index is incremented before the GEP/Load pair so we need to
   // add 1 to the start value.
-  transformByteCompare(GEPA, GEPB, PN, MaxLen, Index, StartIdx, /*IncIdx=*/true,
-                       FoundBB, EndBB);
+  transformByteCompare(LoadAI, LoadBI, PN, MaxLen, Index, StartIdx,
+                       /*IncIdx=*/true, FoundBB, EndBB);
   return true;
 }
 
@@ -655,9 +656,13 @@ Value *LoopIdiomVectorize::createPredicatedFindMismatch(
   return Builder.CreateTrunc(VectorLoopRes64, ResType);
 }
 
-Value *LoopIdiomVectorize::expandFindMismatch(
-    IRBuilder<> &Builder, DomTreeUpdater &DTU, GetElementPtrInst *GEPA,
-    GetElementPtrInst *GEPB, Instruction *Index, Value *Start, Value *MaxLen) {
+Value *LoopIdiomVectorize::expandFindMismatch(IRBuilder<> &Builder,
+                                              DomTreeUpdater &DTU,
+                                              LoadInst *LoadA, LoadInst *LoadB,
+                                              Instruction *Index, Value *Start,
+                                              Value *MaxLen) {
+  auto *GEPA = cast<GetElementPtrInst>(LoadA->getPointerOperand());
+  auto *GEPB = cast<GetElementPtrInst>(LoadB->getPointerOperand());
   Value *PtrA = GEPA->getPointerOperand();
   Value *PtrB = GEPB->getPointerOperand();
 
@@ -853,11 +858,15 @@ Value *LoopIdiomVectorize::expandFindMismatch(
 
   Value *LhsGep =
       Builder.CreateGEP(LoadType, PtrA, GepOffset, "", GEPA->isInBounds());
-  Value *LhsLoad = Builder.CreateLoad(LoadType, LhsGep);
+  LoadInst *LhsLoad =
+      Builder.CreateAlignedLoad(LoadType, LhsGep, LoadA->getAlign());
+  LhsLoad->setAtomic(LoadA->getOrdering(), LoadA->getSyncScopeID());
 
   Value *RhsGep =
       Builder.CreateGEP(LoadType, PtrB, GepOffset, "", GEPB->isInBounds());
-  Value *RhsLoad = Builder.CreateLoad(LoadType, RhsGep);
+  LoadInst *RhsLoad =
+      Builder.CreateAlignedLoad(LoadType, RhsGep, LoadB->getAlign());
+  RhsLoad->setAtomic(LoadB->getOrdering(), LoadB->getSyncScopeID());
 
   Value *MatchCmp = Builder.CreateICmpEQ(LhsLoad, RhsLoad);
   // If we have a mismatch then exit the loop ...
@@ -908,8 +917,7 @@ Value *LoopIdiomVectorize::expandFindMismatch(
   return FinalRes;
 }
 
-void LoopIdiomVectorize::transformByteCompare(GetElementPtrInst *GEPA,
-                                              GetElementPtrInst *GEPB,
+void LoopIdiomVectorize::transformByteCompare(LoadInst *LoadA, LoadInst *LoadB,
                                               PHINode *IndPhi, Value *MaxLen,
                                               Instruction *Index, Value *Start,
                                               bool IncIdx, BasicBlock *FoundBB,
@@ -928,7 +936,7 @@ void LoopIdiomVectorize::transformByteCompare(GetElementPtrInst *GEPA,
     Start = Builder.CreateAdd(Start, ConstantInt::get(Start->getType(), 1));
 
   Value *ByteCmpRes =
-      expandFindMismatch(Builder, DTU, GEPA, GEPB, Index, Start, MaxLen);
+      expandFindMismatch(Builder, DTU, LoadA, LoadB, Index, Start, MaxLen);
 
   // Replaces uses of index & induction Phi with intrinsic (we already
   // checked that the the first instruction of Header is the Phi above).
@@ -1061,12 +1069,12 @@ bool LoopIdiomVectorize::recognizeFindFirstByte() {
         return false;
     }
 
-  // Match the loads and check they are simple.
+  // Match the loads and check they can be widened.
   Value *Search, *Needle;
   if (!match(LoadSearch, m_Load(m_Value(Search))) ||
       !match(LoadNeedle, m_Load(m_Value(Needle))) ||
-      !cast<LoadInst>(LoadSearch)->isSimple() ||
-      !cast<LoadInst>(LoadNeedle)->isSimple())
+      !isVectorizableLoadStore(*cast<LoadInst>(LoadSearch)) ||
+      !isVectorizableLoadStore(*cast<LoadInst>(LoadNeedle)))
     return false;
 
   // Check we are loading valid characters.

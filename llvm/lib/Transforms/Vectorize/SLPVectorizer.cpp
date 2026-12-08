@@ -38,6 +38,7 @@
 #include "llvm/Analysis/DemandedBits.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/IVDescriptors.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopAccessAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -1619,7 +1620,7 @@ static InstructionsState getSameOpcode(ArrayRef<Value *> VL,
           return InstructionsState::invalid();
       } else if (auto *LI = dyn_cast<LoadInst>(I)) {
         auto *BaseLI = cast<LoadInst>(MainOp);
-        if (!LI->isSimple() || !BaseLI->isSimple())
+        if (!isVectorizableLoadStore(*LI) || !isVectorizableLoadStore(*BaseLI))
           return InstructionsState::invalid();
       } else if (auto *Call = dyn_cast<CallInst>(I)) {
         auto *CallBase = cast<CallInst>(MainOp);
@@ -1716,12 +1717,13 @@ static MemoryLocation getLocation(Instruction *I) {
   return MemoryLocation();
 }
 
-/// \returns True if the instruction is not a volatile or atomic load/store.
+/// Treat unordered atomic memory operations as simple when they can be
+/// widened to ordinary vector accesses.
 static bool isSimple(Instruction *I) {
-  if (LoadInst *LI = dyn_cast<LoadInst>(I))
-    return LI->isSimple();
-  if (StoreInst *SI = dyn_cast<StoreInst>(I))
-    return SI->isSimple();
+  if (auto *LI = dyn_cast<LoadInst>(I))
+    return LI->isSimple() || isVectorizableLoadStore(*LI);
+  if (auto *SI = dyn_cast<StoreInst>(I))
+    return SI->isSimple() || isVectorizableLoadStore(*SI);
   if (MemIntrinsic *MI = dyn_cast<MemIntrinsic>(I))
     return !MI->isVolatile();
   return true;
@@ -2473,8 +2475,8 @@ public:
       auto *LI1 = dyn_cast<LoadInst>(V1);
       auto *LI2 = dyn_cast<LoadInst>(V2);
       if (LI1 && LI2) {
-        if (LI1->getParent() != LI2->getParent() || !LI1->isSimple() ||
-            !LI2->isSimple())
+        if (LI1->getParent() != LI2->getParent() ||
+            !isVectorizableLoadStore(*LI1) || !isVectorizableLoadStore(*LI2))
           return CheckSameEntryOrFail();
 
         std::optional<int64_t> Dist = getPointersDiff(
@@ -4649,7 +4651,8 @@ private:
   /// is invariant in the calling loop.
   bool isAliased(const MemoryLocation &Loc1, Instruction *Inst1,
                  Instruction *Inst2) {
-    assert(Loc1.Ptr && isSimple(Inst1) && "Expected simple first instruction.");
+    assert(Loc1.Ptr && isSimple(Inst1) &&
+           "Expected an analyzable memory access.");
     // First check if the result is already in the cache.
     AliasCacheKey Key = std::make_pair(Inst1, Inst2);
     auto Res = AliasCache.try_emplace(Key);
@@ -7140,15 +7143,14 @@ BoUpSLP::LoadsState BoUpSLP::canVectorizeLoads(
   if (DL->getTypeSizeInBits(ScalarTy) != DL->getTypeAllocSizeInBits(ScalarTy))
     return LoadsState::Gather;
 
-  // Make sure all loads in the bundle are simple - we can't vectorize
-  // atomic or volatile loads.
+  // Check every lane before replacing scalar memory operations.
   PointerOps.clear();
   const size_t Sz = VL.size();
   PointerOps.resize(Sz);
   auto *POIter = PointerOps.begin();
   for (Value *V : VL) {
     auto *L = dyn_cast<LoadInst>(V);
-    if (!L || !L->isSimple())
+    if (!L || !isVectorizableLoadStore(*L))
       return LoadsState::Gather;
     *POIter = L->getPointerOperand();
     ++POIter;
@@ -7552,7 +7554,7 @@ BoUpSLP::findPartiallyOrderedLoads(const BoUpSLP::TreeEntry &TE) {
   BBs.reserve(TE.Scalars.size());
   for (Value *V : TE.Scalars) {
     auto *L = dyn_cast<LoadInst>(V);
-    if (!L || !L->isSimple())
+    if (!L || !isVectorizableLoadStore(*L))
       return std::nullopt;
     Ptrs.push_back(L->getPointerOperand());
     BBs.push_back(L->getParent());
@@ -9054,7 +9056,8 @@ BoUpSLP::collectUserStores(const BoUpSLP::TreeEntry *TE) const {
       auto *SI = dyn_cast<StoreInst>(U);
       // Test whether we can handle the store. V might be a global, which could
       // be used in a different function.
-      if (SI == nullptr || !SI->isSimple() || SI->getFunction() != F ||
+      if (SI == nullptr || !isVectorizableLoadStore(*SI) ||
+          SI->getFunction() != F ||
           !isValidElementType(SI->getValueOperand()->getType()))
         continue;
       // Skip entry if already
@@ -9218,7 +9221,7 @@ static void gatherPossiblyVectorizableLoads(
     auto *LI = dyn_cast<LoadInst>(V);
     if (!LI)
       continue;
-    if (R.isDeleted(LI) || R.isVectorized(LI) || !LI->isSimple())
+    if (R.isDeleted(LI) || R.isVectorized(LI) || !isVectorizableLoadStore(*LI))
       continue;
     bool IsFound = false;
     for (auto [Map, Data] : zip(ClusteredDistToLoad, ClusteredLoads)) {
@@ -9829,7 +9832,7 @@ static std::pair<size_t, size_t> generateKeySubkey(
   // Sort the loads by the distance between the pointers.
   if (auto *LI = dyn_cast<LoadInst>(V)) {
     Key = hash_combine(LI->getType(), hash_value(Instruction::Load), Key);
-    if (LI->isSimple())
+    if (isVectorizableLoadStore(*LI))
       SubKey = hash_value(LoadsSubkeyGenerator(Key, LI));
     else
       Key = SubKey = hash_value(LI);
@@ -10222,9 +10225,9 @@ BoUpSLP::TreeEntry::EntryState BoUpSLP::getScalarsVectorizationState(
         LLVM_DEBUG(dbgs() << "SLP: Gathering loads of non-packed type.\n");
       else if (any_of(VL, [](Value *V) {
                  auto *LI = dyn_cast<LoadInst>(V);
-                 return !LI || !LI->isSimple();
+                 return !LI || !isVectorizableLoadStore(*LI);
                }))
-        LLVM_DEBUG(dbgs() << "SLP: Gathering non-simple loads.\n");
+        LLVM_DEBUG(dbgs() << "SLP: Gathering non-vectorizable loads.\n");
       else
         LLVM_DEBUG(dbgs() << "SLP: Gathering non-consecutive loads.\n");
 #endif // NDEBUG
@@ -10361,12 +10364,11 @@ BoUpSLP::TreeEntry::EntryState BoUpSLP::getScalarsVectorizationState(
       LLVM_DEBUG(dbgs() << "SLP: Gathering stores of non-packed type.\n");
       return TreeEntry::NeedToGather;
     }
-    // Make sure all stores in the bundle are simple - we can't vectorize
-    // atomic or volatile stores.
+    // Check every lane before replacing scalar memory operations.
     for (Value *V : VL) {
       auto *SI = cast<StoreInst>(V);
-      if (!SI->isSimple()) {
-        LLVM_DEBUG(dbgs() << "SLP: Gathering non-simple stores.\n");
+      if (!isVectorizableLoadStore(*SI)) {
+        LLVM_DEBUG(dbgs() << "SLP: Gathering non-vectorizable stores.\n");
         return TreeEntry::NeedToGather;
       }
       PointerOps.push_back(SI->getPointerOperand());
@@ -13496,7 +13498,7 @@ void BoUpSLP::transformNodes() {
         auto *LI = dyn_cast<LoadInst>(V);
         if (!LI)
           continue;
-        if (isDeleted(LI) || isVectorized(LI) || !LI->isSimple())
+        if (isDeleted(LI) || isVectorized(LI) || !isVectorizableLoadStore(*LI))
           continue;
         gatherPossiblyVectorizableLoads(
             *this, V, *DL, *SE, *TTI,
@@ -17314,7 +17316,8 @@ BoUpSLP::isGatherShuffledSingleRegisterEntry(
     auto *I = dyn_cast<Instruction>(V);
     return I && !IsSplatOrUndefs && !isVectorized(I) &&
            !isVectorLikeInstWithConstOps(I) &&
-           !areAllUsersVectorized(I, UserIgnoreList) && isSimple(I);
+           !areAllUsersVectorized(I, UserIgnoreList) &&
+           isSimple(I);
   };
   // Check that the neighbor instruction may form a full vector node with the
   // current instruction V. It is possible, if they have same/alternate opcode
@@ -21620,14 +21623,16 @@ void BoUpSLP::BlockScheduling::initScheduleData(Instruction *FromI,
              LI->getMetadata(LLVMContext::MD_invariant_load);
     };
 
-    if (I->mayReadOrWriteMemory() &&
+    bool HasMemoryEffects =
+        I->mayReadOrWriteMemory() &&
         // Simple InvariantLoad does not depend on other memory accesses.
         !CanIgnoreLoad(I) &&
         (!isa<IntrinsicInst>(I) ||
          (cast<IntrinsicInst>(I)->getIntrinsicID() != Intrinsic::sideeffect &&
-          cast<IntrinsicInst>(I)->getIntrinsicID() !=
-              Intrinsic::pseudoprobe))) {
-      // Update the linked list of memory accessing instructions.
+          cast<IntrinsicInst>(I)->getIntrinsicID() != Intrinsic::pseudoprobe));
+    // A store before a call that can unwind or fail to return must remain
+    // visible on that exit, even if the call accesses no memory.
+    if (HasMemoryEffects || !isGuaranteedToTransferExecutionToSuccessor(I)) {
       if (CurrentLoadStore) {
         CurrentLoadStore->setNextLoadStore(SD);
       } else {
@@ -21838,8 +21843,9 @@ void BoUpSLP::BlockScheduling::calculateDependencies(
     if (!NextLoadStore)
       return;
     Instruction *SrcInst = BundleMember->getInst();
-    assert(SrcInst->mayReadOrWriteMemory() &&
-           "NextLoadStore list for non memory effecting bundle?");
+    assert((SrcInst->mayReadOrWriteMemory() ||
+            !isGuaranteedToTransferExecutionToSuccessor(SrcInst)) &&
+           "Unexpected instruction in the memory dependency chain");
     MemoryLocation SrcLoc = getLocation(SrcInst);
     bool SrcMayWrite = SrcInst->mayWriteToMemory();
     unsigned NumAliased = 0;
@@ -21858,6 +21864,8 @@ void BoUpSLP::BlockScheduling::calculateDependencies(
       //    It's important for the loop break condition (see below) to
       //    check this limit even between two read-only instructions.
       if (DistToSrc >= MaxMemDepDistance ||
+          (SrcMayWrite &&
+           !isGuaranteedToTransferExecutionToSuccessor(DepDest->getInst())) ||
           ((SrcMayWrite || DepDest->getInst()->mayWriteToMemory()) &&
            (IsNonSimpleSrc || NumAliased >= AliasedCheckLimit ||
             SLP->isAliased(SrcLoc, SrcInst, DepDest->getInst())))) {
@@ -23703,10 +23711,9 @@ void SLPVectorizerPass::collectSeedInstructions(BasicBlock *BB) {
   // Stores and GEPs according to the underlying objects of their pointer
   // operands.
   for (Instruction &I : *BB) {
-    // Ignore store instructions that are volatile or have a pointer operand
-    // that doesn't point to a scalar type.
+    // Collect stores whose ordering and value type allow widening.
     if (auto *SI = dyn_cast<StoreInst>(&I)) {
-      if (!SI->isSimple())
+      if (!isVectorizableLoadStore(*SI))
         continue;
       if (!isValidElementType(SI->getValueOperand()->getType()))
         continue;

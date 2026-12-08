@@ -16,6 +16,7 @@
 
 #include "llvm/Transforms/Vectorize/LoopVectorizationLegality.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MustExecute.h"
@@ -636,6 +637,22 @@ bool LoopVectorizationLegality::canVectorizeOuterLoop() {
   bool DoExtraAnalysis = ORE->allowExtraAnalysis(DEBUG_TYPE);
 
   for (BasicBlock *BB : TheLoop->blocks()) {
+    // Outer-loop vectorization skips both inner-loop instruction legality
+    // checks and LoopAccessAnalysis.
+    auto Unsupported = find_if(*BB, [](Instruction &I) {
+      return jeandle::isScalarOopCast(I) ||
+             (isa<LoadInst, StoreInst>(I) && !isVectorizableLoadStore(I));
+    });
+    if (Unsupported != BB->end()) {
+      reportVectorizationFailure("Unsupported memory operation or pointer cast",
+                                 "UnsupportedInstruction", ORE, TheLoop,
+                                 &*Unsupported);
+      if (DoExtraAnalysis)
+        Result = false;
+      else
+        return false;
+    }
+
     // Check whether the BB terminator is a BranchInst. Any other terminator is
     // not supported yet.
     auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
@@ -854,6 +871,12 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
 }
 
 bool LoopVectorizationLegality::canVectorizeInstr(Instruction &I) {
+  if (jeandle::isScalarOopCast(I)) {
+    reportVectorizationFailure("Unsupported vector of GC references",
+                               "UnsupportedPointerType", ORE, TheLoop, &I);
+    return false;
+  }
+
   BasicBlock *BB = I.getParent();
   BasicBlock *Header = TheLoop->getHeader();
 
@@ -1239,7 +1262,7 @@ bool LoopVectorizationLegality::canVectorizeIndirectUnsafeDependences() {
 }
 
 bool LoopVectorizationLegality::canVectorizeMemory() {
-  LAI = &LAIs.getInfo(*TheLoop);
+  LAI = &LAIs.getInfo(*TheLoop, LoopAccessInfo::AnalysisMode::Vectorization);
   const OptimizationRemarkAnalysis *LAR = LAI->getReport();
   if (LAR) {
     ORE->emit([&]() {
@@ -1808,7 +1831,7 @@ bool LoopVectorizationLegality::isVectorizableEarlyExitLoop() {
   for (auto *BB : TheLoop->blocks())
     for (auto &I : *BB) {
       if (I.mayWriteToMemory()) {
-        if (isa<StoreInst>(&I) && cast<StoreInst>(&I)->isSimple()) {
+        if (isa<StoreInst>(&I) && isVectorizableLoadStore(I)) {
           HasSideEffects = true;
           continue;
         }

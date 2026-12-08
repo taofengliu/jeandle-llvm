@@ -688,11 +688,20 @@ private:
 /// PSE must be emitted in order for the results of this analysis to be valid.
 class LoopAccessInfo {
 public:
+  /// Vectorization permits the memory accesses supported by the vectorizer.
+  /// Partial allows incomplete run-time pointer checks.
+  enum class AnalysisMode : uint8_t { Normal, Partial, Vectorization };
+
   LLVM_ABI LoopAccessInfo(Loop *L, ScalarEvolution *SE,
                           const TargetTransformInfo *TTI,
                           const TargetLibraryInfo *TLI, AAResults *AA,
                           DominatorTree *DT, LoopInfo *LI, AssumptionCache *AC,
                           bool AllowPartial = false);
+  LLVM_ABI LoopAccessInfo(Loop *L, ScalarEvolution *SE,
+                          const TargetTransformInfo *TTI,
+                          const TargetLibraryInfo *TLI, AAResults *AA,
+                          DominatorTree *DT, LoopInfo *LI, AssumptionCache *AC,
+                          AnalysisMode Mode);
 
   /// Return true we can analyze the memory accesses in the loop and there are
   /// no memory dependence cycles. Note that for dependences between loads &
@@ -786,7 +795,8 @@ private:
   /// Analyze the loop. Returns true if all memory access in the loop can be
   /// vectorized.
   bool analyzeLoop(AAResults *AA, const LoopInfo *LI,
-                   const TargetLibraryInfo *TLI, DominatorTree *DT);
+                   const TargetLibraryInfo *TLI, DominatorTree *DT,
+                   AnalysisMode Mode);
 
   /// Check if the structure of the loop allows it to be analyzed by this
   /// pass.
@@ -953,7 +963,9 @@ LLVM_ABI std::pair<const SCEV *, const SCEV *> getStartAndEndForAccess(
 
 class LoopAccessInfoManager {
   /// The cache.
-  DenseMap<Loop *, std::unique_ptr<LoopAccessInfo>> LoopAccessInfoMap;
+  DenseMap<std::pair<Loop *, LoopAccessInfo::AnalysisMode>,
+           std::unique_ptr<LoopAccessInfo>>
+      LoopAccessInfoMap;
 
   // The used analysis passes.
   ScalarEvolution &SE;
@@ -971,6 +983,8 @@ public:
       : SE(SE), AA(AA), DT(DT), LI(LI), TTI(TTI), TLI(TLI), AC(AC) {}
 
   LLVM_ABI const LoopAccessInfo &getInfo(Loop &L, bool AllowPartial = false);
+  LLVM_ABI const LoopAccessInfo &getInfo(Loop &L,
+                                         LoopAccessInfo::AnalysisMode Mode);
 
   LLVM_ABI void clear();
 

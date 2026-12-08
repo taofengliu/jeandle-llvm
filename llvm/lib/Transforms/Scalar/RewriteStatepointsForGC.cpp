@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Scalar/RewriteStatepointsForGC.h"
+#include "Jeandle/VectorRoots.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
@@ -2879,6 +2880,9 @@ static bool insertParsePoints(Function &F, DominatorTree &DT,
 #endif
 
   relocationViaAlloca(F, DT, Live.getArrayRef(), Records);
+  if (jeandle::isJeandleGC(F.getGC()))
+    for (auto &Info : Records)
+      jeandle::scalarizeVectorRoots(Info.StatepointToken);
   return !Records.empty();
 }
 

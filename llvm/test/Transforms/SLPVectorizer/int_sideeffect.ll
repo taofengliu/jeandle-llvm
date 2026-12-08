@@ -29,7 +29,8 @@ define void @test_sideeffect(ptr %p) {
   ret void
 }
 
-declare void @foo()
+; This inaccessible-memory call always reaches the following load or store.
+declare void @foo() nounwind willreturn
 
 define void @test_inaccessiblememonly(ptr %p) {
 ; CHECK-LABEL: @test_inaccessiblememonly(

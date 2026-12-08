@@ -14,4 +14,5 @@ add_llvm_component_library(LLVMJeandle
   Passes
   Scalar
   Support
+  Vectorize
   )

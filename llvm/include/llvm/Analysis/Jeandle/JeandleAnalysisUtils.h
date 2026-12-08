@@ -10,10 +10,25 @@
 #ifndef LLVM_ANALYSIS_JEANDLE_JEANDLEANALYSISUTILS_H
 #define LLVM_ANALYSIS_JEANDLE_JEANDLEANALYSISUTILS_H
 
+#include "llvm/Support/Compiler.h"
+
 namespace llvm {
+class Instruction;
 class Value;
 class BasicBlock;
 class LazyValueInfo;
+
+/// Whether the value type of this load or store can be widened in its function.
+LLVM_ABI bool isVectorizableLoadStoreType(const Instruction &I);
+
+/// Whether this instruction can be widened to an ordinary vector memory
+/// operation under the current vectorization policy.
+LLVM_ABI bool isVectorizableLoadStore(const Instruction &I);
+
+namespace jeandle {
+/// HotSpot compresses and decompresses object references one at a time.
+LLVM_ABI bool isScalarOopCast(const Instruction &I);
+} // namespace jeandle
 
 /// A jeandle::IsNullEdgeOracle backed by LazyValueInfo: answers "is V provably
 /// null on edge FromBB -> ToBB?" via LVI's edge-predicate query. The

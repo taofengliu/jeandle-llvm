@@ -66,6 +66,7 @@ add_llvm_component_library(LLVMScalarOpts
   Reassociate.cpp
   Reg2Mem.cpp
   RewriteStatepointsForGC.cpp
+  Jeandle/VectorRoots.cpp
   SCCP.cpp
   SROA.cpp
   Scalar.cpp
